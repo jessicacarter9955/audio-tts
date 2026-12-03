@@ -1,0 +1,61 @@
+name: Real model inference CPU
+on:
+  push:
+    paths:
+      - '.github/workflows/model-inference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      OMP_NUM_THREADS: '4'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Resource baseline
+        run: |
+          mkdir -p evidence
+          (nproc; free -h; df -h .) | tee evidence/resources.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Kokoro CPU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir kokoro soundfile
+      - name: Cold and warm samples
+        run: |
+          /usr/bin/time -v python - <<'PY' 2>&1 | tee evidence/metrics.txt
+          import time, json, numpy as np, soundfile as sf, torch
+          from kokoro import KPipeline
+          torch.set_num_threads(4)
+          assert not torch.cuda.is_available()
+          t=time.perf_counter()
+          p=KPipeline(lang_code='a',device='cpu')
+          print('MODEL_INIT_SECONDS',time.perf_counter()-t,flush=True)
+          s='This is an original CPU benchmark for speech synthesis.'
+          for i in range(5):
+              t=time.perf_counter()
+              a=np.concatenate([np.asarray(a) for _,_,a in p(s,voice='af_heart')])
+              dt=time.perf_counter()-t
+              assert np.isfinite(a).all() and np.max(np.abs(a))>0.001
+              sf.write(f'evidence/kokoro_{i}.wav',a,24000)
+              print('BENCH',json.dumps({'trial':i,'seconds':dt,'audio_seconds':len(a)/24000}),flush=True)
+          PY
+      - name: Final resource snapshot
+        if: always()
+        run: (free -h; df -h .) | tee evidence/resources-final.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inference-evidence
+          path: evidence/
+          retention-days: 3
